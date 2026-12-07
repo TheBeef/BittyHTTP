@@ -41,6 +41,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -202,49 +203,81 @@ bool SocketsCon_InitSockCon(struct SocketCon *Con)
 bool SocketsCon_Connect(struct SocketCon *Con,const char *ServerName,
         int portNo)
 {
-    struct hostent *host;
-    struct sockaddr_in serv_addr;
+    fputs("legacy connection outbound occured;",stderr);
+    struct addrinfo hints = {.ai_family=AF_UNSPEC,
+		.ai_socktype=SOCK_STREAM,
+		.ai_flags=AI_ADDRCONFIG,
+		.ai_protocol=0,		
+	}, *result, *ptr;
+	char port[32] = "";
     int flags;
     int ConnectRet;
 
+	sprintf(port, "%d", portNo);
     Con->SocketFD=0;
 
-    host=gethostbyname(ServerName);
-    if(host==NULL)
+	ConnectRet=getaddrinfo(ServerName, port, &hints, &result);
+
+    if(ConnectRet!=0)
     {
         PRIV_SocketsCon_Error(Con,e_ConnectError_gethostbynameFailed);
         return false;
     }
 
-    if((Con->SocketFD=socket(AF_INET,SOCK_STREAM,0))<0)
-    {
-        PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2GetSocket);
-        return false;
-    }
+	for ( ptr = result;ptr;ptr=ptr->ai_next ) {
+		if(ptr->ai_family==AF_INET && /**foarte important*/ ptr->ai_next!=NULL) {
+			struct addrinfo *nx = ptr;
+			do 
+				nx=nx->ai_next;
+			while(nx->ai_next);
 
-    /* Switch to nonblocking */
-    flags=fcntl(Con->SocketFD, F_GETFL, 0);
-    if(flags<0)
-        flags=0;
-    flags|=O_NONBLOCK;
-    fcntl(Con->SocketFD, F_SETFL, flags);
+			nx->ai_next=ptr;
+			//ptr->ai_next=NULL;
+			if(ptr != result) {
+				nx=result;
+				for ( nx=result; nx; nx=ptr->ai_next) {
+					if (nx->ai_next==ptr)
+						nx->ai_next=ptr->ai_next;
+				}
+			}
+			nx=ptr->ai_next;
+			ptr->ai_next=NULL;
+			ptr=nx;
+		}
+		Con->SocketFD=socket(ptr->ai_family,ptr->ai_socktype, ptr->ai_protocol);
+		if(Con->SocketFD==-1) continue;
+		
 
-    memset(&serv_addr,'0',sizeof(serv_addr));
-    serv_addr.sin_family = AF_INET;
-    serv_addr.sin_port = htons(portNo); 
-    serv_addr.sin_addr.s_addr = *(long*)(host->h_addr);
-    memset(&(serv_addr.sin_zero), 0, 8);
+		/* Switch to nonblocking */
+		flags=fcntl(Con->SocketFD, F_GETFL, 0);
+		if(flags<0)
+		    flags=0;
+		flags|=O_NONBLOCK;
+		fcntl(Con->SocketFD, F_SETFL, flags);
 
-    ConnectRet=connect(Con->SocketFD,(struct sockaddr *)&serv_addr,
-            sizeof(serv_addr));
-    Con->Last_errno=errno;
-    if(ConnectRet<0 && errno!=EINPROGRESS)
-    {
-        /* We had an error */
-        PRIV_SocketsCon_Error(Con,e_ConnectError_ConnectFailed);
-        return false;
-    }
+		/*memset(&serv_addr,'0',sizeof(serv_addr));
+		serv_addr.sin_family = AF_INET;
+		serv_addr.sin_port = htons(portNo); 
+		serv_addr.sin_addr.s_addr = *(long*)(host->h_addr);
+		memset(&(serv_addr.sin_zero), 0, 8);*/
 
+		ConnectRet=connect(Con->SocketFD,ptr->ai_addr,
+		        ptr->ai_addrlen);
+		Con->Last_errno=errno;
+		if(ConnectRet<0 && errno!=EINPROGRESS)
+		{
+			if(ptr->ai_next == NULL) {
+				/* We had an error */
+				PRIV_SocketsCon_Error(Con,e_ConnectError_ConnectFailed);
+				return false;
+			} else {
+				close(Con->SocketFD);
+				Con->SocketFD=-1;
+			}
+		} else break;
+
+	}
+ 
     Con->State=e_ConnectState_Connecting;
     Con->TimeoutTS=SocketsCon_Get1mSecCounter();
 
@@ -279,13 +312,8 @@ bool SocketsCon_Connect(struct SocketCon *Con,const char *ServerName,
  ******************************************************************************/
 bool SocketsCon_EnableAddressReuse(struct SocketCon *Con,bool Enable)
 {
-    int newsetting;
-
-    if(Enable)
-        newsetting=1;
-    else
-        newsetting=0;
-
+    int newsetting = (int)(_Bool)Enable;
+ //garantat
     if(setsockopt(Con->SocketFD,SOL_SOCKET,SO_REUSEADDR,&newsetting,
             sizeof(int))<0)
     {
@@ -368,13 +396,14 @@ void SocketsCon_Tick(struct SocketCon *Con)
                             e_ConnectError_Failed2Change2NonBlocking);
                     return;
                 }
-                flags|=O_NONBLOCK;
+				assert(flags & O_NONBLOCK);
+/*                flags|=O_NONBLOCK;
                 if(fcntl(Con->SocketFD,F_SETFL,flags)!=0)
                 {
                     PRIV_SocketsCon_Error(Con,
                             e_ConnectError_Failed2Change2NonBlocking);
                     return;
-                }
+                }*/
 
                 Con->State=e_ConnectState_Connected;
             }
@@ -408,7 +437,7 @@ void SocketsCon_Tick(struct SocketCon *Con)
  *
  * FUNCTION:
  *    This function is a private function that sets a connection to the error
- *    state and frees all it's resourses.
+ *    state and frees all its resourses.
  *
  * RETURNS:
  *    NONE
@@ -597,40 +626,85 @@ void SocketsCon_Close(struct SocketCon *Con)
  ******************************************************************************/
 bool SocketsCon_Listen(struct SocketCon *Con,const char *bindadd,int PortNo)
 {
-    struct sockaddr_in serv_addr;
+//    struct sockaddr_in serv_addr;
 
-    Con->SocketFD=socket(AF_INET,SOCK_STREAM,0);
+	char port[32] ={'\0' };
+    struct addrinfo hints={0}, *res=0, *ptr=0;
+
+	sprintf(port, "%d", PortNo);
+    Con->SocketFD=-1;
+    hints.ai_family=AF_UNSPEC;       // generic
+    hints.ai_socktype=SOCK_STREAM; // tcp
+                                  // este folosit
+    hints.ai_flags = AI_PASSIVE; // daca bindadd este NULL
+                                 //;
+
+    if(getaddrinfo(bindadd, port, &hints, &res) != 0) {
+        perror("getaddr info a ESUIAT!");
+        return -1;
+    }
+
+    for(ptr=res;ptr!=NULL;ptr=ptr->ai_next) {
+        if(ptr->ai_family==AF_INET) {
+            fprintf(stderr, "se evita ipv4 %p\n", (void*) ptr);
+            continue;
+        }
+        if (
+                (Con->SocketFD=socket(ptr->ai_family, ptr->ai_socktype, ptr->ai_protocol ))
+                == -1
+        ) continue;
+
+
+	    /* For DEBUG we disable having to wait for the socket to finally close
+	       (so we can stop and restart without waiting a few minutes) */
+	    {
+			int enable = 1;
+
+			/* We ignore errors from this */
+			setsockopt(Con->SocketFD,SOL_SOCKET,SO_REUSEADDR,&enable,sizeof(int));
+			enable=0;
+			
+			if( ptr->ai_family==AF_INET6 && setsockopt(Con->SocketFD, IPPROTO_IPV6, IPV6_V6ONLY, &enable, sizeof enable) <0 )
+				perror("v6 only");
+	    }
+	 
+		if(bind(Con->SocketFD, ptr->ai_addr, ptr->ai_addrlen)<0)
+		{
+			perror("bind eroare");
+			close(Con->SocketFD);
+			Con->SocketFD=-2;		
+    //PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2Bind);
+		    //return false;
+			
+		} else break;
+    }
+    
+    // `legacy codes Con->SocketFD=socket(AF_INET,SOCK_STREAM,0);
     if(Con->SocketFD<0)
     {
-        PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2GetSocket);
+		if(Con->SocketFD == -2)
+        	PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2Bind);
+		else PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2GetSocket);
         return false;
     }
 
-    /* For DEBUG we disable having to wait for the socket to finally close
-       (so we can stop and restart without waiting a few minutes) */
-    {
-        int enable = 1;
-
-        /* We ignore errors from this */
-        setsockopt(Con->SocketFD,SOL_SOCKET,SO_REUSEADDR,&enable,sizeof(int));
-    }
+	freeaddrinfo(res);
 
     /* Initialize socket structure */
-    bzero((char *)&serv_addr,sizeof(serv_addr));
-    serv_addr.sin_family=AF_INET;
-    if(bindadd==NULL)
-        serv_addr.sin_addr.s_addr=INADDR_ANY;
-    else
-        serv_addr.sin_addr.s_addr=inet_addr(bindadd);
-    serv_addr.sin_port=htons(PortNo);
+    //bzero((char *)&serv_addr,sizeof(serv_addr));
+    //serv_addr.sin_family=AF_INET;
+    //if(bindadd==NULL)
+      //  serv_addr.sin_addr.s_addr=INADDR_ANY;
+    //e/lse
+     //   serv_addr.sin_addr.s_addr=inet_addr(bindadd);
+    //serv_addr.sin_port=htons(PortNo);
 
-    if(bind(Con->SocketFD,(struct sockaddr *)&serv_addr,sizeof(serv_addr))<0)
-    {
-        PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2Bind);
-        return false;
-    }
 
-    listen(Con->SocketFD,5);
+    if (listen(Con->SocketFD,5) == -1 ) {
+    	PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2Bind);
+		perror("listen eroarea"), close(Con->SocketFD);
+		return false;
+	}
 
     Con->State=e_ConnectState_Listening;
 
@@ -663,12 +737,15 @@ bool SocketsCon_Listen(struct SocketCon *Con,const char *bindadd,int PortNo)
  ******************************************************************************/
 bool SocketsCon_Accept(struct SocketCon *Con,struct SocketCon *NewCon)
 {
+	char *host, *service; // pentru noul client
     struct timeval tv;
     fd_set fds;
     int newsockfd;
+
+    struct sockaddr_storage cli_addr;
     socklen_t clilen;
-    struct sockaddr_in cli_addr;
-    int flags;
+
+    int flags, result=-1;
 
     if(Con->State==e_ConnectState_Error)
         return false;
@@ -693,12 +770,31 @@ bool SocketsCon_Accept(struct SocketCon *Con,struct SocketCon *NewCon)
             }
             NewCon->SocketFD=newsockfd;
 
+			host = malloc(NI_MAXHOST);
+			service = malloc(NI_MAXSERV);
+			if(host && service)
+				result = getnameinfo((struct sockaddr *)&cli_addr, clilen, 
+					host, sizeof host,
+					service, sizeof service,
+					NI_NUMERICHOST | NI_NUMERICSERV);
+
+			if ( result == 0 ) {
+				fprintf(stderr, " A fost acceptata o conectiune de la [%s]:%s\n", host, service);
+				NewCon->host=host;
+				NewCon->service=service;
+			} else {
+				NewCon->host=NULL;
+				NewCon->service=NULL;
+			}
+				
+
             /* Switch to nonblocking */
             flags=fcntl(NewCon->SocketFD, F_GETFL, 0);
             if(flags<0)
                 flags=0;
             flags|=O_NONBLOCK;
             fcntl(NewCon->SocketFD, F_SETFL, flags);
+			/*===========*/
 
             NewCon->State=e_ConnectState_Connected;
             return true;

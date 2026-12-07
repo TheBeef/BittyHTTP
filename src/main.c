@@ -54,10 +54,11 @@ bool g_Quit;
 
 int main(void)
 {
+	static const short default_port = 80;
     t_ElapsedTime Waiting2End;
 
     SocketsCon_InitSocketConSystem();
-    WS_Init(&m_WebServerInst,3000,FS_GetFileProperties,FS_SendFile,NULL,NULL);
+    WS_Init(&m_WebServerInst,default_port,FS_GetFileProperties,FS_SendFile,NULL,NULL);
 
     if(!WS_Start(&m_WebServerInst))
     {
@@ -65,7 +66,7 @@ int main(void)
         return 0;
     }
 
-    printf("Waiting for connections on port 3000\n");
+    printf("Waiting for connections on port %d\n", (int) default_port);
 
     g_Quit=false;
     while(!g_Quit)
