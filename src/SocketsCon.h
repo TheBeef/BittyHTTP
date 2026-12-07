@@ -88,6 +88,9 @@ struct SocketCon
     int Last_errno;
     uint32_t TimeoutTS;
     e_ConnectErrorType ErrorCode;
+
+    char *host;
+    char *service;
 };
 
 typedef int t_ConSocketHandle;
