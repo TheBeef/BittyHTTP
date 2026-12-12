@@ -42,6 +42,8 @@
 /***  MACROS                           ***/
 
 /***  TYPE DEFINITIONS                 ***/
+struct addrinfo;    // Defined by the OS's sockets headers
+
 typedef enum
 {
     e_ConnectError_AllOk=0,
@@ -88,6 +90,8 @@ struct SocketCon
     int Last_errno;
     uint32_t TimeoutTS;
     e_ConnectErrorType ErrorCode;
+    struct addrinfo *AddrList;
+    struct addrinfo *NextAddr;
 };
 
 typedef int t_ConSocketHandle;
