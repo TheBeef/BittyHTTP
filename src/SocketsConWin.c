@@ -32,6 +32,11 @@
  ******************************************************************************/
 
 /*** HEADER FILES TO INCLUDE  ***/
+/* getaddrinfo() and IPv6 need Windows Vista or newer.  This has to be set
+   before any of the Windows headers are included. */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include "SocketsConWin.h"
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +49,8 @@
 
 /*** DEFINES                  ***/
 #define CONNECT_TIMEOUT 10000   // How long do we wait before giving up on a connect() (ms)
+#define PORT_STR_SIZE   8       // Size of the buffer used to convert a port number to a string
+#define LISTEN_BACKLOG  5       // The backlog passed to listen()
 
 /*** MACROS                   ***/
 
@@ -53,6 +60,14 @@
 static void PRIV_SocketsCon_Error(struct SocketCon *Con,
         e_ConnectErrorType ErrorCode);
 static uint32_t SocketsCon_Get1mSecCounter(void);
+static bool PRIV_SocketsCon_StartConnect(struct SocketCon *Con,
+        e_ConnectErrorType ErrorCode);
+static void PRIV_SocketsCon_ConnectFailed(struct SocketCon *Con,
+        e_ConnectErrorType ErrorCode);
+static void PRIV_SocketsCon_FreeAddrList(struct SocketCon *Con);
+static bool PRIV_SocketsCon_BindAndListen(struct SocketCon *Con,int Family,
+        const struct sockaddr *Addr,socklen_t AddrLen,
+        e_ConnectErrorType *ErrorCode);
 
 /*** VARIABLE DEFINITIONS     ***/
 
@@ -159,6 +174,8 @@ bool SocketsCon_InitSockCon(struct SocketCon *Con)
     Con->State=e_ConnectState_Idle;
     Con->SocketFD=INVALID_SOCKET;
     Con->ReadInProgress=false;
+    Con->AddrList=NULL;
+    Con->NextAddr=NULL;
 
     return true;
 }
@@ -190,50 +207,162 @@ bool SocketsCon_InitSockCon(struct SocketCon *Con)
 bool SocketsCon_Connect(struct SocketCon *Con,const char *ServerName,
         int portNo)
 {
-    struct hostent *host;
-    struct sockaddr_in serv_addr;
-    int flags;
-    int ConnectRet;
-    u_long mode = 1;  // 1 to enable non-blocking socket
+    struct addrinfo Hints;
+    char PortStr[PORT_STR_SIZE];
 
-    Con->SocketFD=0;
+    Con->SocketFD=INVALID_SOCKET;
+    PRIV_SocketsCon_FreeAddrList(Con);
 
-    host=gethostbyname(ServerName);
-    if(host==NULL)
+    memset(&Hints,0x00,sizeof(Hints));
+    Hints.ai_family=AF_UNSPEC;      // IPv4 or IPv6
+    Hints.ai_socktype=SOCK_STREAM;
+    Hints.ai_flags=AI_NUMERICSERV;
+
+    snprintf(PortStr,sizeof(PortStr),"%d",portNo);
+
+    if(getaddrinfo(ServerName,PortStr,&Hints,&Con->AddrList)!=0)
     {
+        Con->AddrList=NULL;
         PRIV_SocketsCon_Error(Con,e_ConnectError_gethostbynameFailed);
         return false;
     }
+    Con->NextAddr=Con->AddrList;
 
-    if((Con->SocketFD=socket(AF_INET,SOCK_STREAM,0))==SOCKET_ERROR)
+    return PRIV_SocketsCon_StartConnect(Con,e_ConnectError_ConnectFailed);
+}
+
+/*******************************************************************************
+ * NAME:
+ *    PRIV_SocketsCon_StartConnect
+ *
+ * SYNOPSIS:
+ *    static bool PRIV_SocketsCon_StartConnect(struct SocketCon *Con,
+ *          e_ConnectErrorType ErrorCode);
+ *
+ * PARAMETERS:
+ *    Con [I/O] -- The connection to work on.  'NextAddr' is the first
+ *                 address that will be tried.
+ *    ErrorCode [I] -- The error code to set if there are no more addresses
+ *                     to try.
+ *
+ * FUNCTION:
+ *    This function starts a nonblocking connect to the next address in the
+ *    connection's address list.  If an address fails right away then the
+ *    one after it is tried, and so on.
+ *
+ * RETURNS:
+ *    true -- A connect has been started on one of the addresses
+ *    false -- None of the addresses could be started.  The connection has
+ *             been put in the error state.
+ *
+ * SEE ALSO:
+ *    SocketsCon_Connect(), PRIV_SocketsCon_ConnectFailed()
+ ******************************************************************************/
+static bool PRIV_SocketsCon_StartConnect(struct SocketCon *Con,
+        e_ConnectErrorType ErrorCode)
     {
-        PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2GetSocket);
-        return false;
+    struct addrinfo *Addr;
+    int ConnectRet;
+    u_long mode=1;  // 1 to enable non-blocking socket
+
+    while(Con->NextAddr!=NULL)
+    {
+        Addr=Con->NextAddr;
+        Con->NextAddr=Addr->ai_next;
+
+        Con->SocketFD=socket(Addr->ai_family,Addr->ai_socktype,
+                Addr->ai_protocol);
+        if(Con->SocketFD==INVALID_SOCKET)
+        {
+            /* This address family may not be supported, try the next one */
+            Con->Last_errno=WSAGetLastError();
+            ErrorCode=e_ConnectError_Failed2GetSocket;
+            continue;
     }
 
     /* Switch to nonblocking */
     ioctlsocket(Con->SocketFD,FIONBIO,&mode);
 
-    memset(&serv_addr,'0',sizeof(serv_addr));
-    serv_addr.sin_family = AF_INET;
-    serv_addr.sin_port = htons(portNo); 
-    serv_addr.sin_addr.s_addr = *(long*)(host->h_addr);
-    memset(&(serv_addr.sin_zero), 0, 8);
-
-    ConnectRet=connect(Con->SocketFD,(struct sockaddr *)&serv_addr,
-            sizeof(serv_addr));
-    Con->Last_errno=errno;
-    if(ConnectRet==SOCKET_ERROR && WSAGetLastError()!=WSAEINPROGRESS)
+        ConnectRet=connect(Con->SocketFD,Addr->ai_addr,
+                (int)Addr->ai_addrlen);
+        Con->Last_errno=WSAGetLastError();
+        if(ConnectRet==0 || Con->Last_errno==WSAEWOULDBLOCK)
     {
-        /* We had an error */
-        PRIV_SocketsCon_Error(Con,e_ConnectError_ConnectFailed);
+            Con->State=e_ConnectState_Connecting;
+            Con->TimeoutTS=SocketsCon_Get1mSecCounter();
+            return true;
+        }
+
+        /* This address failed, try the next one */
+        closesocket(Con->SocketFD);
+        Con->SocketFD=INVALID_SOCKET;
+        ErrorCode=e_ConnectError_ConnectFailed;
+    }
+
+    PRIV_SocketsCon_Error(Con,ErrorCode);
         return false;
     }
 
-    Con->State=e_ConnectState_Connecting;
-    Con->TimeoutTS=SocketsCon_Get1mSecCounter();
+/*******************************************************************************
+ * NAME:
+ *    PRIV_SocketsCon_ConnectFailed
+ *
+ * SYNOPSIS:
+ *    static void PRIV_SocketsCon_ConnectFailed(struct SocketCon *Con,
+ *          e_ConnectErrorType ErrorCode);
+ *
+ * PARAMETERS:
+ *    Con [I/O] -- The connection to work on
+ *    ErrorCode [I] -- The error code to set if there are no more addresses
+ *                     to try.
+ *
+ * FUNCTION:
+ *    This function is called when a connect that is in progress fails.  It
+ *    closes the socket and moves on to the next address.  If there are no
+ *    more addresses then the connection is put in the error state.
+ *
+ * RETURNS:
+ *    NONE
+ *
+ * SEE ALSO:
+ *    PRIV_SocketsCon_StartConnect()
+ ******************************************************************************/
+static void PRIV_SocketsCon_ConnectFailed(struct SocketCon *Con,
+        e_ConnectErrorType ErrorCode)
+{
+    if(Con->SocketFD!=INVALID_SOCKET)
+        closesocket(Con->SocketFD);
+    Con->SocketFD=INVALID_SOCKET;
 
-    return true;
+    PRIV_SocketsCon_StartConnect(Con,ErrorCode);
+}
+
+/*******************************************************************************
+ * NAME:
+ *    PRIV_SocketsCon_FreeAddrList
+ *
+ * SYNOPSIS:
+ *    static void PRIV_SocketsCon_FreeAddrList(struct SocketCon *Con);
+ *
+ * PARAMETERS:
+ *    Con [I/O] -- The connection to work on
+ *
+ * FUNCTION:
+ *    This function frees the list of addresses that was made when
+ *    connecting (if there is one).
+ *
+ * RETURNS:
+ *    NONE
+ *
+ * SEE ALSO:
+ *    SocketsCon_Connect()
+ ******************************************************************************/
+static void PRIV_SocketsCon_FreeAddrList(struct SocketCon *Con)
+{
+    if(Con->AddrList!=NULL)
+        freeaddrinfo(Con->AddrList);
+    Con->AddrList=NULL;
+    Con->NextAddr=NULL;
 }
 
 /*******************************************************************************
@@ -302,7 +431,7 @@ bool SocketsCon_EnableAddressReuse(struct SocketCon *Con,bool Enable)
  ******************************************************************************/
 void SocketsCon_Tick(struct SocketCon *Con)
 {
-    fd_set rset, wset;
+    fd_set rset, wset, eset;
     struct timeval tval;
     int error;
     int len;
@@ -317,17 +446,33 @@ void SocketsCon_Tick(struct SocketCon *Con)
             FD_ZERO(&rset);
             FD_SET(Con->SocketFD, &rset);
             wset = rset;
+            eset = rset;
             tval.tv_sec = 0;
             tval.tv_usec = 0;
-            if(select(Con->SocketFD+1,&rset,&wset,NULL,&tval)==0)
+            if(select(Con->SocketFD+1,&rset,&wset,&eset,&tval)==0)
             {
                 /* Continue waiting */
                 if(SocketsCon_Get1mSecCounter()-Con->TimeoutTS>CONNECT_TIMEOUT)
                 {
-                    /* We are giving up */
-                    PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2Connect);
+                    /* We are giving up on this address (try the next) */
+                    PRIV_SocketsCon_ConnectFailed(Con,
+                            e_ConnectError_Failed2Connect);
                 }
 
+                return;
+            }
+
+            if(FD_ISSET(Con->SocketFD,&eset))
+            {
+                /* Windows reports a failed connect() in the except set
+                   (try the next address) */
+                len=sizeof(error);
+                error=0;
+                getsockopt(Con->SocketFD,SOL_SOCKET,SO_ERROR,(char *)&error,
+                        &len);
+                Con->Last_errno=error;
+                PRIV_SocketsCon_ConnectFailed(Con,
+                        e_ConnectError_Failed2Getsockopt);
                 return;
             }
 
@@ -337,15 +482,20 @@ void SocketsCon_Tick(struct SocketCon *Con)
                 if(getsockopt(Con->SocketFD,SOL_SOCKET,SO_ERROR,
                         (char *)&error,&len)==SOCKET_ERROR)
                 {
-                    PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2Getsockopt);
+                    PRIV_SocketsCon_ConnectFailed(Con,
+                            e_ConnectError_Failed2Getsockopt);
                     return;
                 }
                 if(error)
                 {
-                    PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2Getsockopt);
+                    /* This address failed to connect (try the next) */
+                    Con->Last_errno=error;
+                    PRIV_SocketsCon_ConnectFailed(Con,
+                            e_ConnectError_Failed2Getsockopt);
                     return;
                 }
                 /* Connection made */
+                PRIV_SocketsCon_FreeAddrList(Con);
 
                 /* Change to nonblocking */
                 ioctlsocket(Con->SocketFD,FIONBIO,&mode);
@@ -395,12 +545,14 @@ static void PRIV_SocketsCon_Error(struct SocketCon *Con,
 {
     Con->State=e_ConnectState_Error;
 
-    if(Con->SocketFD>=0)
+    if(Con->SocketFD!=INVALID_SOCKET)
         closesocket(Con->SocketFD);
 
     Con->ErrorCode=ErrorCode;
 
     Con->SocketFD=INVALID_SOCKET;
+
+    PRIV_SocketsCon_FreeAddrList(Con);
 }
 
 /*******************************************************************************
@@ -540,10 +692,12 @@ void SocketsCon_Close(struct SocketCon *Con)
 {
     Con->State=e_ConnectState_Idle;
 
-    if(Con->SocketFD>=0)
+    if(Con->SocketFD!=INVALID_SOCKET)
         closesocket(Con->SocketFD);
 
     Con->SocketFD=INVALID_SOCKET;
+
+    PRIV_SocketsCon_FreeAddrList(Con);
 }
 
 /*******************************************************************************
@@ -571,12 +725,116 @@ void SocketsCon_Close(struct SocketCon *Con)
  ******************************************************************************/
 bool SocketsCon_Listen(struct SocketCon *Con,const char *bindadd,int PortNo)
 {
-    struct sockaddr_in serv_addr;
+    struct addrinfo Hints;
+    struct addrinfo *AddrList;
+    struct addrinfo *Addr;
+    struct sockaddr_in6 Any6;
+    struct sockaddr_in Any4;
+    char PortStr[PORT_STR_SIZE];
+    e_ConnectErrorType ErrorCode;
 
-    Con->SocketFD=socket(AF_INET,SOCK_STREAM,0);
+    Con->SocketFD=INVALID_SOCKET;
+    ErrorCode=e_ConnectError_Failed2Bind;
+
+    if(bindadd==NULL)
+    {
+        /* Try a dual stack IPv6 socket first */
+        memset(&Any6,0x00,sizeof(Any6));
+        Any6.sin6_family=AF_INET6;
+        Any6.sin6_addr=in6addr_any;
+        Any6.sin6_port=htons(PortNo);
+        if(PRIV_SocketsCon_BindAndListen(Con,AF_INET6,
+                (struct sockaddr *)&Any6,sizeof(Any6),&ErrorCode))
+        {
+            return true;
+        }
+
+        /* No IPv6, fall back to IPv4 only */
+        memset(&Any4,0x00,sizeof(Any4));
+        Any4.sin_family=AF_INET;
+        Any4.sin_addr.s_addr=htonl(INADDR_ANY);
+        Any4.sin_port=htons(PortNo);
+        if(PRIV_SocketsCon_BindAndListen(Con,AF_INET,
+                (struct sockaddr *)&Any4,sizeof(Any4),&ErrorCode))
+        {
+            return true;
+        }
+    }
+    else
+    {
+        memset(&Hints,0x00,sizeof(Hints));
+        Hints.ai_family=AF_UNSPEC;      // IPv4 or IPv6
+        Hints.ai_socktype=SOCK_STREAM;
+        Hints.ai_flags=AI_PASSIVE|AI_NUMERICSERV;
+
+        snprintf(PortStr,sizeof(PortStr),"%d",PortNo);
+
+        if(getaddrinfo(bindadd,PortStr,&Hints,&AddrList)!=0)
+        {
+            PRIV_SocketsCon_Error(Con,e_ConnectError_gethostbynameFailed);
+            return false;
+        }
+
+        for(Addr=AddrList;Addr!=NULL;Addr=Addr->ai_next)
+        {
+            if(PRIV_SocketsCon_BindAndListen(Con,Addr->ai_family,
+                    Addr->ai_addr,(socklen_t)Addr->ai_addrlen,&ErrorCode))
+            {
+                break;
+            }
+        }
+        freeaddrinfo(AddrList);
+
+        if(Addr!=NULL)
+            return true;
+    }
+
+    PRIV_SocketsCon_Error(Con,ErrorCode);
+    return false;
+}
+
+/*******************************************************************************
+ * NAME:
+ *    PRIV_SocketsCon_BindAndListen
+ *
+ * SYNOPSIS:
+ *    static bool PRIV_SocketsCon_BindAndListen(struct SocketCon *Con,
+ *          int Family,const struct sockaddr *Addr,socklen_t AddrLen,
+ *          e_ConnectErrorType *ErrorCode);
+ *
+ * PARAMETERS:
+ *    Con [I/O] -- The connection to work on
+ *    Family [I] -- The address family to use (AF_INET or AF_INET6)
+ *    Addr [I] -- The address to bind to
+ *    AddrLen [I] -- The size of 'Addr'
+ *    ErrorCode [O] -- The error code for what went wrong (only set when
+ *                     false is returned)
+ *
+ * FUNCTION:
+ *    This function opens a socket for one address, binds to it, and starts
+ *    listening.  IPv6 sockets are set to also accept IPv4 connections.
+ *
+ * RETURNS:
+ *    true -- things worked out.  The connection is in the listening state.
+ *    false -- There was an error.  The socket has been closed but the
+ *             connection has NOT been put in the error state (so another
+ *             address can be tried).
+ *
+ * SEE ALSO:
+ *    SocketsCon_Listen()
+ ******************************************************************************/
+static bool PRIV_SocketsCon_BindAndListen(struct SocketCon *Con,int Family,
+        const struct sockaddr *Addr,socklen_t AddrLen,
+        e_ConnectErrorType *ErrorCode)
+{
+    int enable;
+    int disable;
+
+    Con->SocketFD=socket(Family,SOCK_STREAM,0);
     if(Con->SocketFD==INVALID_SOCKET)
     {
-        PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2GetSocket);
+        Con->Last_errno=WSAGetLastError();
+        *ErrorCode=e_ConnectError_Failed2GetSocket;
         return false;
     }
 
@@ -590,6 +848,16 @@ bool SocketsCon_Listen(struct SocketCon *Con,const char *bindadd,int PortNo)
                 (const char *)&enable,sizeof(int));
     }
 
+    if(Family==AF_INET6)
+    {
+        /* Also accept IPv4 connections on this socket (as IPv4 mapped
+           addresses).  Windows defaults to IPv6 only.  We ignore
+           errors from this. */
+        disable=0;
+        setsockopt(Con->SocketFD,IPPROTO_IPV6,IPV6_V6ONLY,
+                (const char *)&disable,sizeof(int));
+    }
+
     /* Initialize socket structure */
     memset((char *)&serv_addr,0x00,sizeof(serv_addr));
     serv_addr.sin_family=AF_INET;
@@ -599,14 +867,16 @@ bool SocketsCon_Listen(struct SocketCon *Con,const char *bindadd,int PortNo)
         serv_addr.sin_addr.s_addr=inet_addr(bindadd);
     serv_addr.sin_port=htons(PortNo);
 
-    if(bind(Con->SocketFD,(struct sockaddr *)&serv_addr,sizeof(serv_addr))==
-            SOCKET_ERROR)
+    if(bind(Con->SocketFD,Addr,AddrLen)==SOCKET_ERROR)
     {
-        PRIV_SocketsCon_Error(Con,e_ConnectError_Failed2Bind);
+        Con->Last_errno=WSAGetLastError();
+        closesocket(Con->SocketFD);
+        Con->SocketFD=INVALID_SOCKET;
+        *ErrorCode=e_ConnectError_Failed2Bind;
         return false;
     }
 
-    listen(Con->SocketFD,5);
+    listen(Con->SocketFD,LISTEN_BACKLOG);
 
     Con->State=e_ConnectState_Listening;
 
@@ -641,10 +911,9 @@ bool SocketsCon_Accept(struct SocketCon *Con,struct SocketCon *NewCon)
 {
     struct timeval tv;
     fd_set fds;
-    int newsockfd;
+    SOCKET newsockfd;
     socklen_t clilen;
-    struct sockaddr_in cli_addr;
-    int flags;
+    struct sockaddr_storage cli_addr;
     u_long mode = 1;  // 1 to enable non-blocking socket
 
     if(Con->State==e_ConnectState_Error)
@@ -663,7 +932,7 @@ bool SocketsCon_Accept(struct SocketCon *Con,struct SocketCon *NewCon)
             /* We have a new connection coming in */
             newsockfd=accept(Con->SocketFD,(struct sockaddr *)&cli_addr,
                     &clilen);
-            if(newsockfd==SOCKET_ERROR)
+            if(newsockfd==INVALID_SOCKET)
             {
                 PRIV_SocketsCon_Error(Con,e_ConnectError_AcceptError);
                 return false;
@@ -671,7 +940,7 @@ bool SocketsCon_Accept(struct SocketCon *Con,struct SocketCon *NewCon)
             NewCon->SocketFD=newsockfd;
 
             /* Switch to nonblocking */
-            ioctlsocket(Con->SocketFD,FIONBIO,&mode);
+            ioctlsocket(NewCon->SocketFD,FIONBIO,&mode);
 
             NewCon->State=e_ConnectState_Connected;
             return true;
@@ -780,7 +1049,8 @@ int SocketsCon_GetLastErrNo(struct SocketCon *Con)
  *    e_ConnectError_AllOk -- We didn't have an error (it means we have an
  *                            unhandled error, or your calling this even though
  *                            nothing failed)
- *    e_ConnectError_gethostbynameFailed -- The call to gethostbyname() failed
+ *    e_ConnectError_gethostbynameFailed -- The server name or bind address
+ *                            could not be resolved (getaddrinfo() failed)
  *    e_ConnectError_Failed2GetSocket --
  *    e_ConnectError_ConnectFailed --
  *    e_ConnectError_Failed2Connect --
